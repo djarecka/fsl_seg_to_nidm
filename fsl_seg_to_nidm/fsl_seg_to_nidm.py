@@ -132,21 +132,30 @@ def add_seg_data(nidmdoc,subjid,fs_stats_entity_id, add_to_nidm=False, forceagen
     else:
         # query to get agent id for subjid
         #find subject ids and sessions in NIDM document
+            # NOTE: match on str(?sid) rather than a typed "..."^^xsd:string literal.
+            # PyNIDM versions disagree on whether src_subject_id is serialized as a
+            # plain literal or an explicitly xsd:string-typed one (e.g. PyNIDM 4.5.0
+            # input emits "X"^^xsd:string, PyNIDM 5.0.0 input emits plain "X"), and
+            # rdflib's SPARQL engine treats those as non-matching terms even though
+            # RDF 1.1 considers them the same value -- a hardcoded ^^xsd:string in
+            # the query silently fails to match whichever serialization it wasn't
+            # written against. str() coercion matches either.
             query = """
                     PREFIX ndar:<https://ndar.nih.gov/api/datadictionary/v2/dataelement/>
                     PREFIX rdf:<http://www.w3.org/1999/02/22-rdf-syntax-ns#>
                     PREFIX prov:<http://www.w3.org/ns/prov#>
-                    PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 
                     select distinct ?agent
                     where {
 
                         ?agent rdf:type prov:Agent ;
-                        ndar:src_subject_id \"%s\"^^xsd:string .
+                        ndar:src_subject_id ?sid .
+                        FILTER (str(?sid) = \"%s\")
 
                     }""" % subjid
             #print(query)
             qres = nidmdoc.query(query)
+            qres2 = []
             if len(qres) == 0:
                 print('Subject ID (%s) was not found in existing NIDM file...' %subjid)
                 ##############################################################################
@@ -158,13 +167,13 @@ def add_seg_data(nidmdoc,subjid,fs_stats_entity_id, add_to_nidm=False, forceagen
                         PREFIX ndar:<https://ndar.nih.gov/api/datadictionary/v2/dataelement/>
                         PREFIX rdf:<http://www.w3.org/1999/02/22-rdf-syntax-ns#>
                         PREFIX prov:<http://www.w3.org/ns/prov#>
-                        PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 
                         select distinct ?agent
                         where {
 
                             ?agent rdf:type prov:Agent ;
-                            ndar:src_subject_id \"%s\"^^xsd:string .
+                            ndar:src_subject_id ?sid .
+                            FILTER (str(?sid) = \"%s\")
 
                         }""" % subjid.lstrip('0')
                     #print(query)
@@ -176,12 +185,12 @@ def add_seg_data(nidmdoc,subjid,fs_stats_entity_id, add_to_nidm=False, forceagen
                             print('Found subject ID after stripping zeros: %s in NIDM file (agent: %s)' %(subjid.lstrip('0'),row[0]))
                             participant_agent = row[0]
                 #######################################################################################
-                if (forceagent is not False) and (qres2==0):
+                if (forceagent is not False) and (len(qres2) == 0):
                     print('Explicitly creating agent in existing NIDM file...')
                     participant_agent = niiri[getUUID()]
                     nidmdoc.add((participant_agent,RDF.type,Constants.PROV['Agent']))
                     nidmdoc.add((participant_agent,URIRef(Constants.NIDM_SUBJECTID.uri),Literal(subjid, datatype=XSD.string)))
-                elif (forceagent is False) and (qres==0) and (qres2==0):
+                elif (forceagent is False) and (len(qres) == 0) and (len(qres2) == 0):
                     print('Not explicitly adding agent to NIDM file, no output written')
                     exit()
             else:

@@ -41,7 +41,7 @@ setup(
     packages=PACKAGES,
     install_requires=[
         'numpy',
-	'pynidm',
+        'pynidm<5.0.0',
         'pandas',
     ], # Add requirements as necessary
     include_package_data=True,
