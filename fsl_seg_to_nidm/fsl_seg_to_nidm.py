@@ -43,6 +43,7 @@ from prov.model import QualifiedName,PROV_ROLE, ProvDocument, PROV_ATTR_USED_ENT
 from prov.model import Namespace as provNamespace
 
 # standard library
+import warnings
 from pickle import dumps
 import os
 from os.path import join,basename,splitext,isfile,dirname
@@ -76,7 +77,65 @@ def url_validator(url):
     except:
         return False
 
-def add_seg_data(nidmdoc,subjid,fs_stats_entity_id, add_to_nidm=False, forceagent=False):
+def sessions_of(graph, acquisitions):
+    """
+    The nidm:Session(s) the given AcquisitionObjects were acquired in: each one's
+    prov:wasGeneratedBy acquisition activity's dct:isPartOf, when that target is
+    itself typed nidm:Session, as bidsmri2nidm records it (ported from the same
+    fix in ReproNim/segstats_jsonld and ReproNim/ants_seg_to_nidm). Empty when
+    none of them belongs to a Session.
+    """
+    sessions = set()
+    for acquisition in acquisitions:
+        for activity in graph.objects(acquisition, Constants.PROV['wasGeneratedBy']):
+            for container in graph.objects(activity, Constants.DCT['isPartOf']):
+                if (container, RDF.type, Constants.NIDM['Session']) in graph:
+                    sessions.add(container)
+    return sorted(sessions)
+
+
+def select_acquisition(rows, acq_filenames, subjid):
+    '''
+    Pick the anatomical AcquisitionObjects the stats were computed from.
+    Ported from the identical function in ReproNim/segstats_jsonld and
+    ReproNim/ants_seg_to_nidm.
+
+    :param rows: query results with .acqObj and .filename (the input's nfo:filename)
+    :param acq_filenames: file names of the image(s) FSL used, or None
+    :param subjid: subject identifier, for messages
+    :return: list of AcquisitionObjects to link; empty to leave the stats unlinked
+
+    A subject can have several anatomical acquisitions (sessions, runs, acq-
+    variants). With acq_filenames, each name must match exactly one acquisition,
+    and all of them are linked. Without it, a single candidate is linked. Anything
+    else is left unlinked with a warning rather than linked to a guess.
+    '''
+    if not acq_filenames:
+        candidates = sorted({r.acqObj for r in rows})
+        if len(candidates) == 1:
+            return candidates
+        if not candidates:
+            warnings.warn(f"No anatomical AcquisitionObject found for subject {subjid}; "
+                          f"the stats are not linked to an acquisition")
+        else:
+            warnings.warn(f"{len(candidates)} anatomical AcquisitionObjects found for subject "
+                          f"{subjid}; the stats are not linked to an acquisition "
+                          f"(-acq_filename names the ones used)")
+        return []
+    chosen = []
+    for name in acq_filenames:
+        want = os.path.basename(name)
+        matches = sorted({r.acqObj for r in rows
+                          if r.filename is not None and str(r.filename).split('/')[-1] == want})
+        if len(matches) != 1:
+            warnings.warn(f"{len(matches)} anatomical AcquisitionObjects with file name {want} found "
+                          f"for subject {subjid}; the stats are not linked to an acquisition")
+            return []
+        chosen.append(matches[0])
+    return sorted(set(chosen))
+
+
+def add_seg_data(nidmdoc,subjid,fs_stats_entity_id, add_to_nidm=False, forceagent=False, acq_filename=None):
     '''
     WIP: this function creates a NIDM file of brain volume data and if user supplied a NIDM-E file it will add brain volumes to the
     NIDM-E file for the matching subject ID
@@ -121,6 +180,8 @@ def add_seg_data(nidmdoc,subjid,fs_stats_entity_id, add_to_nidm=False, forceagen
     nidmdoc.add((association_bnode,RDF.type,Constants.PROV['Association']))
     nidmdoc.add((association_bnode,Constants.PROV['hadRole'],Constants.NIDM_NEUROIMAGING_ANALYSIS_SOFTWARE))
     nidmdoc.add((association_bnode,Constants.PROV['agent'],software_agent))
+
+    used_acquisitions = []  # only ever resolved below when add_to_nidm; stays empty otherwise
 
     if not add_to_nidm:
 
@@ -197,33 +258,32 @@ def add_seg_data(nidmdoc,subjid,fs_stats_entity_id, add_to_nidm=False, forceagen
                  for row in qres:
                     print('Found subject ID: %s in NIDM file (agent: %s)' %(subjid,row[0]))
                     participant_agent = row[0]
-            # adding T1w object with prov used to the software activity
+            # Pick the T1w AcquisitionObject(s) the stats were computed from. A subject
+            # can have several (sessions, runs, acq- variants); acq_filename disambiguates
+            # them the same way as in segstats_jsonld/ants_seg_to_nidm -- see
+            # select_acquisition's docstring. Without it, a single unambiguous candidate
+            # is still linked; more than one is left unlinked with a warning rather than
+            # a guess (previously: a RuntimeError, so no output was written at all).
             query_acq = prepareQuery(
                 """
                 PREFIX prov:  <http://www.w3.org/ns/prov#>
                 PREFIX nidm:  <http://purl.org/nidash/nidm#>
                 PREFIX sio:   <http://semanticscience.org/resource/>
                 PREFIX nfo:   <http://www.semanticdesktop.org/ontologies/2007/03/22/nfo#>
-                SELECT DISTINCT ?acqObj
+                SELECT DISTINCT ?acqObj ?filename
                 WHERE {
                 ?acqObj a nidm:AcquisitionObject ;
                 prov:wasGeneratedBy/prov:qualifiedAssociation/prov:agent ?subject ;
                 nidm:hadAcquisitionModality nidm:MagneticResonanceImaging ;
-                nidm:hadImageUsageType nidm:Anatomical
+                nidm:hadImageUsageType nidm:Anatomical .
+                OPTIONAL { ?acqObj nfo:filename ?filename }
                 }
                 """
             )
             res = list(nidmdoc.query(query_acq, initBindings={"subject": participant_agent}))
-            if not res:
-                #raise RuntimeError("No AcquisitionObject found for that subject")
-                warnings.warn(f"No T1-weighted AcquisitionObject found for subject {subjid}")
-                acq_obj = None
-            elif len(res) > 1:
-                raise RuntimeError(f"Expected exactly 1 AcquisitionObject, found {len(res)} ")
-            else:
-                acq_obj = res[0].acqObj
+            used_acquisitions = select_acquisition(res, acq_filename, subjid)
 
-            if acq_obj:
+            for acq_obj in used_acquisitions:
                 nidmdoc.add((software_activity, Constants.PROV['used'], acq_obj))
 
     #create a blank node and qualified association with prov:Agent for participant
@@ -236,21 +296,35 @@ def add_seg_data(nidmdoc,subjid,fs_stats_entity_id, add_to_nidm=False, forceagen
     # add association between FSStatsCollection and computation activity
     nidmdoc.add((URIRef(fs_stats_entity_id.uri),Constants.PROV['wasGeneratedBy'],software_activity))
 
-    # get project uuid from NIDM doc and make association with software_activity
-    query = """
-                        prefix nidm: <http://purl.org/nidash/nidm#>
-                        PREFIX rdf:<http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+    # Make the stats activity part of the Session the linked T1w acquisition was made
+    # in, when there is one (never created here, only reused); otherwise fall back to
+    # the input's Project(s), as before. Ported from the same fix in segstats_jsonld
+    # and ants_seg_to_nidm -- see notes/babs.md, 2026-12-22.
+    containers = sessions_of(nidmdoc, used_acquisitions)
+    if containers:
+        for session in containers:
+            nidmdoc.add((software_activity, Constants.DCT["isPartOf"], session))
+    else:
+        if used_acquisitions:
+            warnings.warn(f"Every T1-weighted AcquisitionObject used by subject {subjid}'s stats "
+                          f"belongs to no nidm:Session; the stats are made part of the input's "
+                          f"nidm:Project instead. A Session is read as acquisition object -> "
+                          f"prov:wasGeneratedBy -> activity -> dct:isPartOf -> nidm:Session.")
+        # get project uuid from NIDM doc and make association with software_activity
+        query = """
+                            prefix nidm: <http://purl.org/nidash/nidm#>
+                            PREFIX rdf:<http://www.w3.org/1999/02/22-rdf-syntax-ns#>
 
-                        select distinct ?project
-                        where {
+                            select distinct ?project
+                            where {
 
-                            ?project rdf:type nidm:Project .
+                                ?project rdf:type nidm:Project .
 
-                        }"""
+                            }"""
 
-    qres = nidmdoc.query(query)
-    for row in qres:
-        nidmdoc.add((software_activity, Constants.DCT["isPartOf"], row['project']))
+        qres = nidmdoc.query(query)
+        for row in qres:
+            nidmdoc.add((software_activity, Constants.DCT["isPartOf"], row['project']))
 
 def test_connection(remote=False):
     """helper function to test whether an internet connection exists.
@@ -305,6 +379,12 @@ def main():
     parser.add_argument('-forcenidm','--forcenidm', action='store_true',required=False,
                         help='If adding to NIDM file this parameter forces the data to be added even if the participant'
                              'doesnt currently exist in the NIDM file.')
+    parser.add_argument('-acq_filename', '--acq_filename', dest='acq_filename', nargs='+', required=False,
+                        default=None,
+                        help='File name(s) of the T1w image(s) the stats were computed from. Each name must '
+                             'match exactly one of the subject\'s anatomical AcquisitionObjects by nfo:filename '
+                             'basename; all of them are linked. Without it, the stats are linked only when the '
+                             'subject has a single anatomical AcquisitionObject.')
 
     args = parser.parse_args()
 
@@ -346,7 +426,7 @@ def main():
             # print(nidmdoc.serializeTurtle())
 
             # add seg data to new NIDM file
-            add_seg_data(nidmdoc=nidmdoc,subjid=args.subjid,fs_stats_entity_id=e.identifier)
+            add_seg_data(nidmdoc=nidmdoc,subjid=args.subjid,fs_stats_entity_id=e.identifier,acq_filename=args.acq_filename)
 
              #serialize NIDM file
             print("Writing NIDM file...")
@@ -378,9 +458,9 @@ def main():
                 nidmdoc = g1 + g2
 
             if args.forcenidm is not False:
-                add_seg_data(nidmdoc=nidmdoc,subjid=args.subjid,fs_stats_entity_id=e.identifier,add_to_nidm=True, forceagent=True)
+                add_seg_data(nidmdoc=nidmdoc,subjid=args.subjid,fs_stats_entity_id=e.identifier,add_to_nidm=True, forceagent=True,acq_filename=args.acq_filename)
             else:
-                add_seg_data(nidmdoc=nidmdoc,subjid=args.subjid,fs_stats_entity_id=e.identifier,add_to_nidm=True)
+                add_seg_data(nidmdoc=nidmdoc,subjid=args.subjid,fs_stats_entity_id=e.identifier,add_to_nidm=True,acq_filename=args.acq_filename)
 
 
             #serialize NIDM file
@@ -458,7 +538,7 @@ def main():
             # print(nidmdoc.serializeTurtle())
 
             # add seg data to new NIDM file
-            add_seg_data(nidmdoc=nidmdoc,subjid=args.subjid,fs_stats_entity_id=e.identifier)
+            add_seg_data(nidmdoc=nidmdoc,subjid=args.subjid,fs_stats_entity_id=e.identifier,acq_filename=args.acq_filename)
 
              #serialize NIDM file
             print("Writing NIDM file...")
@@ -492,9 +572,9 @@ def main():
                 nidmdoc = g1 + g2
 
             if args.forcenidm is not False:
-                add_seg_data(nidmdoc=nidmdoc,subjid=args.subjid,fs_stats_entity_id=e.identifier,add_to_nidm=True, forceagent=True)
+                add_seg_data(nidmdoc=nidmdoc,subjid=args.subjid,fs_stats_entity_id=e.identifier,add_to_nidm=True, forceagent=True,acq_filename=args.acq_filename)
             else:
-                add_seg_data(nidmdoc=nidmdoc,subjid=args.subjid,fs_stats_entity_id=e.identifier,add_to_nidm=True)
+                add_seg_data(nidmdoc=nidmdoc,subjid=args.subjid,fs_stats_entity_id=e.identifier,add_to_nidm=True,acq_filename=args.acq_filename)
 
 
             #serialize NIDM file
