@@ -145,3 +145,21 @@ def test_multisession_subject_with_acq_filename_uses_the_named_session():
     add_seg_data(graph, SUBJECT_ID, STATS, add_to_nidm=True, acq_filename=[_t1w("2")])
 
     assert _part_of(graph) == {EX["session/2"]}
+
+
+# -- CLI guard ----------------------------------------------------------------
+
+def test_acq_filename_without_nidm_is_a_cli_error(monkeypatch, capsys):
+    """-acq_filename only resolves acquisitions in an existing input graph; a
+    new document (-o without -n) has none to link to. Same guard as
+    segstats_jsonld/ants_seg_to_nidm."""
+    import sys
+    from fsl_seg_to_nidm.fsl_seg_to_nidm import main
+
+    monkeypatch.setattr(sys, "argv", [
+        "fsl_seg_to_nidm.py", "-f", "stats.json", "-subjid", "001",
+        "-o", "out.ttl", "-acq_filename", "sub-001_T1w.nii.gz",
+    ])
+    with pytest.raises(SystemExit):
+        main()
+    assert "-acq_filename requires -n/--nidm" in capsys.readouterr().err
